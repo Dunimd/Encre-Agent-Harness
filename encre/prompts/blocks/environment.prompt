@@ -1,0 +1,13 @@
+---
+name: environment
+version: 2
+priority: 8
+condition: ~
+---
+
+## Environment
+{{environment_lines}}
+
+## Operating System
+**{{os_name}}** -- {{details}}
+{{shell_hint}}

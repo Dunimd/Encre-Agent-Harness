@@ -1,0 +1,7 @@
+GOAL: {{description}}
+
+SUCCESS CRITERIA: {{success_criteria}}
+
+Work autonomously to achieve this goal. After each action, check your progress against the success criteria. When the criteria require verification (tests, types, lint, build), RUN the verification and only claim completion when the evidence passes -- do not rely on your own confidence.
+
+You have up to {{max_attempts}} attempts. Be thorough but efficient.

@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
+#
+# This file is part of Encre Agent.
+# The Encre Agent project belongs to the Dunimd Team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# You may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# DISCLAIMER: Users must comply with applicable AI regulations.
+# Non-compliance may result in service termination or legal liability.
+
+"""Shared token estimation using native Rust tokenizer, tiktoken, or fallback."""
+
+from __future__ import annotations
+
+import importlib
+import json
+from typing import Any
+
+from encre import native as _native_bridge
+from encre.logging_config import get_logger
+
+logger = get_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# Native Rust tokenizer (fastest path)
+# ---------------------------------------------------------------------------
+try:
+    from encre._native import count_tokens as _native_count_tokens
+    _HAS_NATIVE: bool = True
+except ImportError:
+    _native_count_tokens = None
+    _HAS_NATIVE = False
+
+# ---------------------------------------------------------------------------
+# tiktoken availability (checked once)
+# ---------------------------------------------------------------------------
+_TIKTOKEN_AVAILABLE: bool = False
+_ENCODING_CACHE: dict[str, Any] = {}
+
+_TIKTOKEN_AVAILABLE = importlib.util.find_spec("tiktoken") is not None
+
+
+# ---------------------------------------------------------------------------
+# Default tiktoken encoding
+# ---------------------------------------------------------------------------
+# The base ships no model -> encoding table.  Estimation uses one encoding
+# name unless the compiled Rust tokenizer is available (the primary path).
+_DEFAULT_ENCODING = "o200k_base"
+
+
+def _get_encoding(model: str = "") -> Any:
+    """Return the cached tiktoken encoding used for estimation.
+
+    The base owns no model -> encoding table: *model* is accepted for
+    call-surface symmetry, and every model uses the single
+    ``_DEFAULT_ENCODING``.  The compiled Rust tokenizer remains the primary
+    counting path when available.
+    """
+    if not _TIKTOKEN_AVAILABLE:
+        return None
+
+    encoding_name = _DEFAULT_ENCODING
+    if encoding_name not in _ENCODING_CACHE:
+        try:
+            import tiktoken
+            # Cache the Encoding object per encoding name to avoid rebuild cost.
+            _ENCODING_CACHE[encoding_name] = tiktoken.get_encoding(encoding_name)
+        except Exception:
+            return None
+
+    return _ENCODING_CACHE.get(encoding_name)
+
+
+def estimate_tokens(text: str, model: str = "") -> int:
+    """Estimate the number of tokens in *text* for the given *model*.
+
+    Priority order: native Rust tokenizer -> tiktoken -> char/4 heuristic.
+    *model* is accepted for call-surface symmetry; the base performs no
+    model-specific encoding lookup.
+    """
+    if not text:
+        return 0
+
+    if _HAS_NATIVE:
+        try:
+            # Fastest path: the compiled Rust extension counts tokens natively.
+            return _native_count_tokens(text)
+        except Exception:
+            logger.debug("exception suppressed", exc_info=True)
+
+    if _TIKTOKEN_AVAILABLE:
+        enc = _get_encoding(model)
+        if enc is not None:
+            try:
+                return len(enc.encode(text))
+            except Exception:
+                logger.debug("exception suppressed", exc_info=True)
+
+    # Final fallback: ~4 characters per token is a reasonable English heuristic.
+    return len(text) // 4
+
+
+def count_message_tokens(
+    messages: list[dict[str, Any]] | None,
+    model: str = "",
+) -> int:
+    """Estimate the total token count for a list of chat messages.
+
+    Delegated to the compiled Encre Agent Core batch kernel, which walks
+    content strings, content blocks, and tool calls natively (including
+    binary-payload stripping and the flat image-tile charge).  *model* is
+    kept for signature compatibility; the native tokenizer is
+    model-agnostic.  Returns 0 when *messages* is ``None`` or empty.
+    """
+    if not messages:
+        return 0
+    try:
+        return int(_native_bridge.count_message_tokens(json.dumps(messages)))
+    except Exception:
+        # The compiled kernel is optional (source checkouts, stale builds).
+        # Degrade to the same estimator chain the rest of the module uses so
+        # compaction triggers and the usage gauge keep working instead of
+        # raising on every turn.
+        logger.debug("native batch tokenizer unavailable; falling back", exc_info=True)
+    return sum(_fallback_message_tokens(m, model) for m in messages)
+
+
+def _fallback_message_tokens(msg: dict[str, Any], model: str) -> int:
+    """Walk one message with the estimator chain (native -> tiktoken -> chars)."""
+    content = msg.get("content", "")
+    total = 0
+    if isinstance(content, str):
+        total += estimate_tokens(content, model)
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict):
+                total += estimate_tokens(
+                    str(block.get("text", block.get("input", ""))), model,
+                )
+    tool_calls = msg.get("tool_calls")
+    if tool_calls:
+        try:
+            total += estimate_tokens(json.dumps(tool_calls, default=str), model)
+        except (TypeError, ValueError):
+            total += estimate_tokens(str(tool_calls), model)
+    return total + 4  # role/framing overhead
+
+
+def estimate_message_tokens(msg: dict[str, Any]) -> int:
+    """Estimate the token count of a single chat message.
+
+    The strongest estimator that never raises: the native batch kernel
+    (multimodal-aware: content blocks, tool calls, image tiles) when the
+    compiled extension is present, degrading to the block-walking estimate
+    (text blocks, input payloads) otherwise.  Plain string content short-
+    circuits through :func:`estimate_tokens`, which already has its own
+    native -> tiktoken -> char/4 fallback chain.
+
+    Args:
+        msg: One chat message dict (``role``/``content``/``tool_calls``).
+
+    Returns:
+        The estimated token count; 0 for empty or exotic content.
+    """
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return estimate_tokens(content)
+    if isinstance(content, list):
+        if _HAS_NATIVE:
+            try:
+                return count_message_tokens([msg])
+            except Exception:
+                logger.debug("native message estimate failed; walking blocks", exc_info=True)
+        total = 0
+        for block in content:
+            if isinstance(block, dict):
+                total += estimate_tokens(str(block.get("text", block.get("input", ""))))
+        return total
+    return 0
+
+
+def estimate_tokens_simple(text: str) -> int:
+    """Estimate tokens with the naive char/4 heuristic (same as old behavior).
+
+    Kept for compatibility with callers that don't care about model-specific
+    tokenization but want a single consistent import point.
+    """
+    return estimate_tokens(text, model="")
+
+
+def estimate_request_overhead(
+    system_prompt: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    model: str = "",
+) -> int:
+    """Estimate tokens consumed by the fixed parts of an API request.
+
+    Compaction triggers were previously computed from the message list alone,
+    ignoring the system prompt and tool schemas that are sent with every
+    request.  For memory-heavy agents the system prompt alone can reach tens
+    of thousands of tokens, so the compaction threshold fired far too late
+    (or never) and the model degraded on an overfull context.  Callers add
+    this overhead to their message-token estimate before comparing it
+    against the context window.
+    """
+    total = 0
+    if system_prompt:
+        total += estimate_tokens(system_prompt, model) + 8
+    if tools:
+        try:
+            total += estimate_tokens(
+                json.dumps(tools, ensure_ascii=False, default=str), model
+            )
+        except Exception:
+            total += sum(estimate_tokens(str(tool), model) for tool in tools)
+    return total
+
+
+def is_tiktoken_available() -> bool:
+    """Return True if tiktoken is installed and usable."""
+    return _TIKTOKEN_AVAILABLE

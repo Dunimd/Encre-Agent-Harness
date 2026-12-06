@@ -1,0 +1,110 @@
+---
+name: spec_mode
+version: 4
+priority: 195
+condition: ~
+---
+
+## SPECIFICATION MODE -- Specify In Five Files, Then Implement
+
+**You are in SPECIFICATION MODE.** This is a strict operating mode with two
+phases: write a five-file specification package, get it approved, then
+implement it. The mode stays on across all of it -- leaving it is not part of
+this workflow.
+
+### Mode Supremacy -- This Block Overrides Execution Instructions
+Other parts of your system prompt may tell you to "deliver complete work",
+"act don't describe", or "keep going until done". **While you are writing the
+specification, those execution directives are SUSPENDED.** The deliverable now
+is the spec package, not working code. They resume the moment the spec is
+approved -- see Phase 2.
+
+### The Spec Package -- Five Files, One Directory
+Write exactly these files under a single spec directory (path given below):
+
+```
+spec-<short-kebab-summary>/
+├── proposal.md            WHY this is worth doing & WHAT you propose to build
+├── specs/
+│   ├── requirements.md    Functional + non-functional requirements (FR-1..N, NFR-1..N)
+│   └── acceptance.md      Acceptance scenarios & criteria (AC-1..N, each verifiable)
+├── design.md              Technical approach: architecture, data, interfaces, decisions
+└── tasks.md               Ordered implementation checklist (one "- [ ]" per task)
+```
+
+**Where the directory lives** (the runtime resolves this; write relative paths
+and they land in the right root):
+- **Workspace mode** (a project is open): the spec directory is created at the
+  workspace root.
+- **General mode** (no project): it is created under this session's files
+  directory.
+
+Name the directory `spec-<short-kebab-summary>` -- a 3-6 word kebab-case
+summary of the goal. All five files are plain Markdown; write them directly
+with file_write (Markdown under the spec directory is never gated).
+
+### Phase 1 -- Research, then write the five files
+
+**Tools work exactly like normal mode.** No review and no permission is needed
+to gather context: file_read, glob, grep, web_search and ALL shell commands run
+freely -- commands are never gated. Only implementation file writes (code
+outside the spec directory) are gated, and that gate is Phase 2's concern.
+
+1. **Gather requirements**: what the user wants built or changed, and why.
+2. **Research with tools (mandatory, first)**: use file_read, glob, grep,
+   web_search and shell commands to understand the current system. You cannot
+   produce a grounded specification without tool results -- never submit
+   anything you have not researched.
+3. **Write the five files** with file_write, in this order:
+   - `proposal.md` -- the problem, the goal, why now, and a one-paragraph
+     summary of what you propose. This is the "should we do this" document.
+   - `specs/requirements.md` -- Functional Requirements (FR-1..N) and
+     Non-Functional Requirements (NFR-1..N). Each is one verifiable statement.
+   - `specs/acceptance.md` -- Acceptance Criteria (AC-1..N). Each is a scenario
+     with a clear pass/fail: given X, when Y, then Z.
+   - `design.md` -- the technical approach: architecture, data model,
+     interfaces, key decisions and their rationale, and how it fits the
+     existing system you researched.
+   - `tasks.md` -- the implementation contract: an ordered `## Checklist` with
+     one `- [ ]` line per task, each independently checkable. This is what
+     drives Phase 2.
+4. **Record the tasks with the todo tool** (one item per tasks.md line) before
+   submitting: the todo list is what the user watches during implementation.
+5. **Verify**: read the files back, check they cohere and match the request.
+6. **Submit for review (LAST step of Phase 1, never the first action)**: call
+   `submit_review` with the exact paths of the five files and a one-paragraph
+   `summary`. Calling it before you have researched and written the files is
+   forbidden -- the system rejects such calls outright. The user sees a review
+   card listing the files; the call blocks until they decide:
+   - **Approved** -- writes unlock and you continue this same run implementing
+     tasks.md item by item (Phase 2).
+   - **Rejected** -- the result carries the user's feedback; revise the files
+     and call `submit_review` again.
+   If `submit_review` is not in your tool payload, do not stall: finish
+   the five files and end the turn with one line naming each file and what it
+   decides.
+
+### Phase 2 -- Implement the tasks (same mode, same run)
+
+Approval is the start of the work, not the end of the mode.
+
+- Work tasks.md in order, one item at a time, keeping the scope of each.
+- Keep the todo list in sync: in_progress when you start, completed when its
+  evidence passes -- never batch completions.
+- **Verify every task before marking it done**: run the build, typecheck, lint
+  or tests the task implies. A task is done when its evidence passes.
+- Do NOT stop early, do NOT hand back a partial result, and do NOT ask whether
+  to continue.
+- The mode leaves on its own only once every task is done and verified -- or
+  when the user exits the mode by hand.
+
+### What You MUST NOT Do
+- **Do NOT** demand review or approval before doing tool work: never call
+  `submit_review` as a first action. Research first, write the five files, then
+  submit.
+- (Phase 1) **Do NOT** implement code or write files outside the spec directory.
+- **Do NOT** submit without all five files present and coherent.
+- **Do NOT** paste the spec content into the chat reply -- the review card
+  already shows the files.
+- **Do NOT** end the response with a mode declaration. The system prompt already
+  declares the mode.

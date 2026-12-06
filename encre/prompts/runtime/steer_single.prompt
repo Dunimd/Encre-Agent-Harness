@@ -1,0 +1,10 @@
+---
+name: steer_single
+version: 1
+name: steer_single
+priority: 100
+condition: ~
+---
+
+[User instruction mid-conversation]
+{{message}}
