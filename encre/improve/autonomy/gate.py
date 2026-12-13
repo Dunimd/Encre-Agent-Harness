@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 # Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
 #
@@ -21,11 +20,11 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
-"""The Eok restraint gate: "may this proactive message go out *now*?"
+"""The Ember restraint gate: "may this proactive message go out *now*?"
 
-Eok is the agent's own voice on the ``eok-main`` surface -- it speaks when a
+Ember is the agent's own voice on the ``ember-main`` surface -- it speaks when a
 background/self-run task reaches a milestone worth reporting, not on a timer
-and not to fill silence.  This gate is the single restraint point every Eok
+and not to fill silence.  This gate is the single restraint point every Ember
 message passes before it is pushed, so "the agent felt like talking" can
 never degenerate into noise.
 
@@ -34,41 +33,40 @@ It is deliberately **separate** from
 answers "should the agent *self-run* right now, and on what duty?", while
 this gate answers "may one already-produced *report* be spoken?".  The two
 never share mutable planning state -- the autonomy self-run depends on the
-governor's plan/budget and must not be perturbed by Eok.  What Eok *does*
+governor's plan/budget and must not be perturbed by Ember.  What Ember *does*
 reuse is the governor's **primitives** and the same shared evolution config,
 so the restraint math stays one vocabulary:
 
 * ``RollingBudget`` -- the sliding daily-cap counter (reused unchanged).
 * ``_in_quiet_hours`` -- the local-clock quiet-hours test (reused unchanged).
 * :func:`encre.memdir.consolidation.load_evolution_config` -- the shared
-  config every ``eok_*`` knob is hot-read from.
+  config every ``proactive_report_*`` knob is hot-read from.
 
 Config (hot-read, conservative defaults; all optional)::
 
-    eok_enabled: true            # master switch
-    eok_quiet_start: 22          # local hour Eok goes silent (exclusive start)
-    eok_quiet_end: 8             # local hour Eok may speak again
-    eok_daily_budget: 12         # max Eok messages per rolling day
-    eok_min_gap_seconds: 900     # min seconds between two Eok messages
+    proactive_report_enabled: true            # master switch
+    proactive_report_quiet_start: 22          # local hour Ember goes silent (exclusive start)
+    proactive_report_quiet_end: 8             # local hour Ember may speak again
+    proactive_report_daily_budget: 12         # max Ember messages per rolling day
+    proactive_report_min_gap_seconds: 900     # min seconds between two Ember messages
 
-The quiet window (22-8) is Eok's own and is deliberately **offset** from the
-dream's 0-7 window so a late-night consolidation and an Eok report never
+The quiet window (22-8) is Ember's own and is deliberately **offset** from the
+dream's 0-7 window so a late-night consolidation and an Ember report never
 compete for the user's attention in the same hour.
 
 Class-dependent restraint -- the one place this gate is *not* uniform:
 
-* **A-class (``task_progress``)** -- a report that a self-run/background task
-  *finished or stalled*.  The user may well be waiting on exactly this
-  result, so gating it on "the user is idle" would be backwards (the idle
-  gate exists to avoid interrupting *active* work, and a task the user kicked
-  off is work they asked for).  A-class therefore **skips the idle gate**
-  entirely and only passes ``enabled`` + ``quiet`` + ``budget`` +
-  ``min_gap``.  This keeps completion reports from being swallowed while
-  still respecting sleep, the daily cap and a minimum spacing floor.
-* **B/C-class (memory / environment, Phase 3)** -- these are *unrequested*
-  observations, so they will additionally pass a ``user_idle`` gate (the
-  governor's idle clock) before speaking.  Not wired yet; the hook is the
-  ``kind`` branch in :meth:`EokGate.allow`.
+* **A-class (``task_progress``)** -- the kind a background self-run used to
+  announce when it finished.  It **skips the idle gate** entirely and only
+  passes ``enabled`` + ``quiet`` + ``budget`` + ``min_gap``.  The channel is
+  retired from the Ember voice (a finished autonomous task is work the user
+  asked for, so the bus no longer raises it), but the exemption stays: the
+  gate is kind-agnostic and a completion result, when some surface does speak
+  it, must never be swallowed by the idle gate.
+* **B/C-class (memory / environment)** -- these are *unrequested*
+  observations (``uncertainty_check``, ``memory_followup``), so they
+  additionally pass a ``user_idle`` gate (the governor's idle clock) before
+  speaking: the ``kind`` branch in :meth:`ProactiveReportGate.allow`.
 """
 
 from __future__ import annotations
@@ -81,7 +79,7 @@ from encre.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["EokGate"]
+__all__ = ["ProactiveReportGate"]
 
 # ---------------------------------------------------------------------------
 # Tunables (defaults; hot-read overrides come from the shared evolution config)
@@ -89,25 +87,25 @@ __all__ = ["EokGate"]
 
 #: Master switch (config key).  Default on: the gate below is quiet by
 #: construction (quiet hours + budget + min-gap), so "on" is restrained.
-_EOK_ENABLED_KEY = "eok_enabled"
-_EOK_ENABLED_DEFAULT = True
+_REPORT_ENABLED_KEY = "proactive_report_enabled"
+_REPORT_ENABLED_DEFAULT = True
 
-#: Eok's own quiet window (local clock).  Offset from the dream's 0-7 window.
-_EOK_QUIET_START_KEY = "eok_quiet_start"
-_EOK_QUIET_START_DEFAULT = 22
-_EOK_QUIET_END_KEY = "eok_quiet_end"
-_EOK_QUIET_END_DEFAULT = 8
+#: Ember's own quiet window (local clock).  Offset from the dream's 0-7 window.
+_REPORT_QUIET_START_KEY = "proactive_report_quiet_start"
+_REPORT_QUIET_START_DEFAULT = 22
+_REPORT_QUIET_END_KEY = "proactive_report_quiet_end"
+_REPORT_QUIET_END_DEFAULT = 8
 
-#: Rolling-window message budget: at most this many Eok messages per day.
-_EOK_DAILY_BUDGET_KEY = "eok_daily_budget"
-_EOK_DAILY_BUDGET_DEFAULT = 12
+#: Rolling-window message budget: at most this many Ember messages per day.
+_REPORT_DAILY_BUDGET_KEY = "proactive_report_daily_budget"
+_REPORT_DAILY_BUDGET_DEFAULT = 12
 
-#: Minimum seconds between two Eok messages (any class).
-_EOK_MIN_GAP_KEY = "eok_min_gap_seconds"
-_EOK_MIN_GAP_DEFAULT = 900.0
+#: Minimum seconds between two Ember messages (any class).
+_REPORT_MIN_GAP_KEY = "proactive_report_min_gap_seconds"
+_REPORT_MIN_GAP_DEFAULT = 900.0
 
 #: The A-class message kind that skips the idle gate (see module docstring).
-#: B/C kinds are Phase 3 and will be added to the idle-gated set.
+#: Every other kind is idle-gated.
 _IDLE_EXEMPT_KINDS = frozenset({"task_progress"})
 
 
@@ -123,11 +121,11 @@ def _hot_config() -> dict[str, Any]:
         return {}
 
 
-class EokGate:
-    """Decides whether one Eok message may be spoken now; never speaks itself.
+class ProactiveReportGate:
+    """Decides whether one Ember message may be spoken now; never speaks itself.
 
     Pure restraint math over timestamps and the shared config -- no I/O, no
-    asyncio, no model call.  One instance per process (owned by the Eok
+    asyncio, no model call.  One instance per process (owned by the Ember
     trigger bus), so the daily budget and the min-gap clock are process-wide
     and two sessions can never double-speak.
 
@@ -137,7 +135,7 @@ class EokGate:
     """
 
     def __init__(self) -> None:
-        self._budget_cap = _EOK_DAILY_BUDGET_DEFAULT
+        self._budget_cap = _REPORT_DAILY_BUDGET_DEFAULT
         self._budget = RollingBudget(
             window_seconds=86400.0,
             cap=self._budget_cap,
@@ -149,33 +147,33 @@ class EokGate:
     @staticmethod
     def _enabled() -> bool:
         try:
-            return bool(_hot_config().get(_EOK_ENABLED_KEY, _EOK_ENABLED_DEFAULT))
+            return bool(_hot_config().get(_REPORT_ENABLED_KEY, _REPORT_ENABLED_DEFAULT))
         except Exception:
             logger.debug("exception suppressed", exc_info=True)
-            return bool(_EOK_ENABLED_DEFAULT)
+            return bool(_REPORT_ENABLED_DEFAULT)
 
     @staticmethod
     def _quiet_bounds() -> tuple[int, int]:
         cfg = _hot_config()
         try:
-            start = int(cfg.get(_EOK_QUIET_START_KEY, _EOK_QUIET_START_DEFAULT))
+            start = int(cfg.get(_REPORT_QUIET_START_KEY, _REPORT_QUIET_START_DEFAULT))
         except Exception:
             logger.debug("exception suppressed", exc_info=True)
-            start = int(_EOK_QUIET_START_DEFAULT)
+            start = int(_REPORT_QUIET_START_DEFAULT)
         try:
-            end = int(cfg.get(_EOK_QUIET_END_KEY, _EOK_QUIET_END_DEFAULT))
+            end = int(cfg.get(_REPORT_QUIET_END_KEY, _REPORT_QUIET_END_DEFAULT))
         except Exception:
             logger.debug("exception suppressed", exc_info=True)
-            end = int(_EOK_QUIET_END_DEFAULT)
+            end = int(_REPORT_QUIET_END_DEFAULT)
         return start, end
 
     def _current_budget(self) -> RollingBudget:
         """The daily-cap budget, rebuilt if the configured cap changed."""
         try:
-            cap = int(_hot_config().get(_EOK_DAILY_BUDGET_KEY, _EOK_DAILY_BUDGET_DEFAULT))
+            cap = int(_hot_config().get(_REPORT_DAILY_BUDGET_KEY, _REPORT_DAILY_BUDGET_DEFAULT))
         except Exception:
             logger.debug("exception suppressed", exc_info=True)
-            cap = int(_EOK_DAILY_BUDGET_DEFAULT)
+            cap = int(_REPORT_DAILY_BUDGET_DEFAULT)
         if cap != self._budget_cap:
             # A config change rebuilds the window; the spent stamps are not
             # carried over (a rare, operator-driven reset, not a steady state).
@@ -188,11 +186,11 @@ class EokGate:
         try:
             return max(
                 0.0,
-                float(_hot_config().get(_EOK_MIN_GAP_KEY, _EOK_MIN_GAP_DEFAULT)),
+                float(_hot_config().get(_REPORT_MIN_GAP_KEY, _REPORT_MIN_GAP_DEFAULT)),
             )
         except Exception:
             logger.debug("exception suppressed", exc_info=True)
-            return float(_EOK_MIN_GAP_DEFAULT)
+            return float(_REPORT_MIN_GAP_DEFAULT)
 
     # -- restraint ----------------------------------------------------------
 
@@ -216,7 +214,7 @@ class EokGate:
             return False
         # Class-dependent restraint: A-class (task_progress) is a result the
         # user may be waiting on, so it skips the idle gate.  Unrequested
-        # B/C-class reports (Phase 3) will require the user to be idle.
+        # B/C-class reports require the user to be idle.
         if str(kind or "") not in _IDLE_EXEMPT_KINDS:
             if not self._user_idle():
                 return False
@@ -233,7 +231,7 @@ class EokGate:
 
         Only consulted for non-exempt kinds.  Reading the shared governor's
         ``user_idle()`` keeps one definition of idleness across autonomy and
-        Eok; if the governor is unavailable we stay silent (conservative).
+        Ember; if the governor is unavailable we stay silent (conservative).
         """
         try:
             from encre.improve.evolution.engine import get_shared_evolution_engine

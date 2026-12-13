@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 # Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
 #
@@ -21,25 +20,25 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
-"""The Eok governor: the ONE heartbeat of the self-evolution system.
+"""The Ember governor: the ONE heartbeat of the self-evolution system.
 
 Before the governor there were four uncoordinated triggers -- the loop's
-autonomy heartbeat, the dream's timer thread, the Eok memory-followup poll
+autonomy heartbeat, the dream's timer thread, the Ember memory-followup poll
 and the core ``CommitmentWatcher`` scan loop -- each with its own cadence,
 its own gates and its own partial view of the graph.  The governor replaces
-all of them: it is the process-level scheduler Eok owns, and every idle-time
+all of them: it is the process-level scheduler Ember owns, and every idle-time
 duty (autonomy self-run, dream consolidation, commitment surfacing, skill
 verification) flows through exactly one tick.
 
 Priority order per tick (the user always wins):
 
-1. **Control-plane requests** -- reflect / verify duties Eok or the user
+1. **Control-plane requests** -- reflect / verify duties Ember or the user
    explicitly asked for (the engine's request queue).  Honored even while a
    user turn runs, but executed only when no turn is in flight so the
    request can never interleave with live conversation.
 2. **Commitment scan** -- one pass over due commitments; the stage
    bookkeeping lives here (write-before-announce, so a crash can skip one
-   voice, never spam).  Consumers ride the surface mirror: the Eok trigger
+   voice, never spam).  Consumers ride the surface mirror: the Ember trigger
    bus voices the reminder (gated), the core watcher dispatches the wake.
 3. **Dream window** -- :meth:`NightlyConsolidator.maybe_run` carries its
    own nightly-floor and idle-drive gating; the governor only provides the
@@ -58,8 +57,8 @@ flight.
 from __future__ import annotations
 
 import asyncio
-import time
 import json
+import time
 import uuid
 from collections import deque
 from dataclasses import replace
@@ -70,17 +69,17 @@ from encre.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["EokGovernor", "get_shared_eok_governor"]
+__all__ = ["AutonomyGovernor", "get_shared_autonomy_governor"]
 
 #: Minimum seconds between commitment scans (matches the old watcher's
 #: cadence; the governor tick itself is coarser).
 _COMMITMENT_SCAN_MIN_INTERVAL = 60.0
 
-#: Self-run records kept in the Eok work log (newest last, persisted).
+#: Self-run records kept in the Ember work log (newest last, persisted).
 _MAX_RUN_LOG = 20
 
 
-class EokGovernor:
+class AutonomyGovernor:
     """The single scheduler of every idle-time evolution duty.
 
     Args:
@@ -120,7 +119,7 @@ class EokGovernor:
             return
         self._stop = asyncio.Event()
         self._task = asyncio.get_running_loop().create_task(self._heartbeat())
-        logger.info("[eok.governor] heartbeat started")
+        logger.info("[autonomy.governor] heartbeat started")
 
     async def stop(self) -> None:
         """Stop the heartbeat (cooperative; safe to call twice)."""
@@ -142,6 +141,7 @@ class EokGovernor:
         proactive = getattr(self._engine, "proactive", None)
         return {
             "running": bool(task is not None and not task.done()),
+            "live_loops": len(self._live_loops()),
             "tick_seconds": getattr(proactive, "tick_seconds", None),
             "last_commitment_scan": self._last_commitment_scan,
             "skill_verifiers": len(self._skill_verifiers),
@@ -149,14 +149,14 @@ class EokGovernor:
         }
 
     # ------------------------------------------------------------------
-    # Work log (what Eok actually did, persisted across restarts)
+    # Work log (what Ember actually did, persisted across restarts)
     # ------------------------------------------------------------------
 
     def _runs_path(self) -> Path:
-        """Where the work log lives (``<data>/eok_runs.json``)."""
+        """Where the work log lives (``<data>/autonomy_runs.json``)."""
         from encre.pluginapi.memory import get_data_dir
 
-        return Path(get_data_dir()) / "eok_runs.json"
+        return Path(get_data_dir("runtime")) / "autonomy_runs.json"
 
     def _load_runs(self) -> None:
         """Load the persisted work log; a missing file is simply empty."""
@@ -167,7 +167,7 @@ class EokGovernor:
                     if isinstance(item, dict):
                         self._runs.append(item)
         except Exception:
-            logger.debug("[eok.governor] work log load skipped", exc_info=True)
+            logger.debug("[autonomy.governor] work log load skipped", exc_info=True)
 
     def _record_run(self, **record: Any) -> None:
         """Append one self-run record and persist the bounded log."""
@@ -182,7 +182,7 @@ class EokGovernor:
             )
             tmp.replace(path)
         except Exception:
-            logger.debug("[eok.governor] work log persist failed", exc_info=True)
+            logger.debug("[autonomy.governor] work log persist failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # Skill verifiers (verify-duty executors)
@@ -208,7 +208,7 @@ class EokGovernor:
                     if get(skill_id) is not None:
                         return verifier
                 except Exception:
-                    logger.debug("[eok.governor] verifier lookup failed", exc_info=True)
+                    logger.debug("[autonomy.governor] verifier lookup failed", exc_info=True)
         return self._skill_verifiers[0] if self._skill_verifiers else None
 
     # ------------------------------------------------------------------
@@ -236,7 +236,7 @@ class EokGovernor:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.warning("[eok.governor] tick failed", exc_info=True)
+                logger.warning("[autonomy.governor] tick failed", exc_info=True)
                 await asyncio.sleep(proactive.tick_seconds)
 
     async def _tick(self) -> None:
@@ -244,25 +244,35 @@ class EokGovernor:
         engine = self._engine
         proactive = engine.proactive
 
-        # 1. Control-plane requests (Eok/user explicit duties first).
+        # 1. Control-plane requests (Ember/user explicit duties first).
         for request in engine.drain_control_requests():
             try:
                 await self._execute_control_request(request)
             except Exception:
                 logger.warning(
-                    "[eok.governor] control request failed: %s", request, exc_info=True,
+                    "[autonomy.governor] control request failed: %s",
+                    request,
+                    exc_info=True,
                 )
 
         # 2. Commitment scan (time-driven; one scanner, many consumers).
         self._scan_commitments()
 
         # 3. Dream window (the consolidator owns its night/idle gates).
-        self._dream_tick()
+        await self._dream_tick()
 
         # 4. Autonomy duty -- the user turn always wins, so the gates run
         #    only when every live loop is idle.
         proactive.heartbeat_maintenance()
         if self._any_turn_in_flight():
+            return
+        # A self-run needs a live loop that owns a delegation engine.  Planning
+        # without one only burns a daily budget slot before failing, so the
+        # availability gate runs first.
+        if not any(
+            getattr(loop, "delegation", None) is not None
+            for loop in self._live_loops()
+        ):
             return
         plan = proactive.plan(
             self._graph_entries(),
@@ -272,7 +282,9 @@ class EokGovernor:
         if plan is None:
             return
         logger.info(
-            "[eok.governor] self-run start kind=%s reason=%s", plan.kind, plan.reason,
+            "[autonomy.governor] self-run start kind=%s reason=%s",
+            plan.kind,
+            plan.reason,
         )
         try:
             await self._execute_plan(plan)
@@ -284,12 +296,12 @@ class EokGovernor:
     # ------------------------------------------------------------------
 
     async def _execute_control_request(self, request: dict[str, Any]) -> None:
-        """Run one Eok/user-requested duty (reflect or verify)."""
+        """Run one Ember/user-requested duty (reflect or verify)."""
         kind = str(request.get("kind", "") or "")
         reason = str(request.get("reason", "") or "")
         if kind == "reflect":
             scope = str(request.get("scope", "") or "")
-            logger.info("[eok.governor] reflect requested scope=%s reason=%s", scope, reason)
+            logger.info("[autonomy.governor] reflect requested scope=%s reason=%s", scope, reason)
             self._engine.reflect()
             return
         if kind == "verify":
@@ -304,14 +316,16 @@ class EokGovernor:
                 artifact = get(skill_id)
             if artifact is not None and skill_id:
                 logger.info(
-                    "[eok.governor] re-verifying skill=%s reason=%s", skill_id, reason,
+                    "[autonomy.governor] re-verifying skill=%s reason=%s",
+                    skill_id,
+                    reason,
                 )
                 verifier.verify(artifact)
                 return
-            logger.info("[eok.governor] verifying all pending skills")
+            logger.info("[autonomy.governor] verifying all pending skills")
             verifier.verify_pending()
             return
-        logger.debug("[eok.governor] unknown control request kind: %s", kind)
+        logger.debug("[autonomy.governor] unknown control request kind: %s", kind)
 
     # ------------------------------------------------------------------
     # Commitment scan (the ONE scanner)
@@ -322,7 +336,7 @@ class EokGovernor:
 
         Stage metadata is written BEFORE the announcement so a crash
         between the two can only skip one voice, never spam duplicates.
-        Consumers ride the surface mirror (``commitment_due``): the Eok
+        Consumers ride the surface mirror (``commitment_due``): the Ember
         trigger bus voices the reminder and the core watcher dispatches
         the scheduler wake.
         """
@@ -345,7 +359,7 @@ class EokGovernor:
             visible = layers.visible_for_project()
             due, expired = iter_due_commitments(visible, now)
         except Exception:
-            logger.debug("[eok.governor] commitment scan read failed", exc_info=True)
+            logger.debug("[autonomy.governor] commitment scan read failed", exc_info=True)
             return
         for entry, stage in due:
             meta = dict(getattr(entry, "metadata", {}) or {})
@@ -358,7 +372,8 @@ class EokGovernor:
                 layers.update_metadata(entry.id, {COMMITMENT_STAGE_KEY: stage})
             except Exception:
                 logger.warning(
-                    "[eok.governor] commitment stage write failed: %s", entry.id,
+                    "[autonomy.governor] commitment stage write failed: %s",
+                    entry.id,
                     exc_info=True,
                 )
                 continue
@@ -378,22 +393,28 @@ class EokGovernor:
             try:
                 layers.update_metadata(entry_id, {COMMITMENT_STATUS_KEY: COMMITMENT_STATUS_EXPIRED})
             except Exception:
-                logger.debug("[eok.governor] expire write failed", exc_info=True)
+                logger.debug("[autonomy.governor] expire write failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # Dream window
     # ------------------------------------------------------------------
 
-    def _dream_tick(self) -> None:
-        """Offer the clock to the dream; the consolidator gates itself."""
+    async def _dream_tick(self) -> None:
+        """Offer the clock to the dream without blocking the heartbeat.
+
+        Consolidation and its gated synchronous tools use ``asyncio.run`` in
+        a worker thread when no loop is running there. Running the pass on
+        the heartbeat thread made those tools refuse the nested loop, so the
+        opt-in tool/deep-scan families could never execute.
+        """
         consolidator = getattr(self._engine, "consolidator", None)
         maybe_run = getattr(consolidator, "maybe_run", None)
         if not callable(maybe_run):
             return
         try:
-            maybe_run()
+            await asyncio.to_thread(maybe_run)
         except Exception:
-            logger.warning("[eok.governor] dream tick failed", exc_info=True)
+            logger.warning("[autonomy.governor] dream tick failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # Autonomy duty execution (relocated from the per-loop heartbeat)
@@ -432,8 +453,7 @@ class EokGovernor:
         starve every older one, so the cursor advances on each self-run.
         """
         loops = [
-            loop for loop in self._live_loops()
-            if getattr(loop, "delegation", None) is not None
+            loop for loop in self._live_loops() if getattr(loop, "delegation", None) is not None
         ]
         if not loops:
             return None
@@ -464,10 +484,10 @@ class EokGovernor:
                     found = True
                     break
             except Exception:
-                logger.debug("[eok.governor] builtin skill lookup failed", exc_info=True)
+                logger.debug("[autonomy.governor] builtin skill lookup failed", exc_info=True)
         self._engine.notify_surface(
             "verify_result" if found else "verify_unavailable",
-            "eok-main",
+            "ember-main",
             {
                 "skill_id": skill_id,
                 "reason": reason,
@@ -475,7 +495,7 @@ class EokGovernor:
                 "found": found,
             },
         )
-        logger.info("[eok.governor] builtin verify skill=%s found=%s", skill_id, found)
+        logger.info("[autonomy.governor] builtin verify skill=%s found=%s", skill_id, found)
         self._record_run(
             kind="verify",
             reason=reason,
@@ -511,7 +531,7 @@ class EokGovernor:
         try:
             return dict(_features.assess_memory_groom(layers, queue_pending=pending))
         except Exception:
-            logger.debug("[eok.governor] memory groom assessment failed", exc_info=True)
+            logger.debug("[autonomy.governor] memory groom assessment failed", exc_info=True)
             return {}
 
     async def _execute_plan(self, plan: Any) -> None:
@@ -529,7 +549,7 @@ class EokGovernor:
         engine = self._engine
         loop = self._execution_loop()
         if loop is None:
-            logger.warning("[eok.governor] no live loop can host the self-run")
+            logger.warning("[autonomy.governor] no live loop can host the self-run")
             return
         autonomy_session_id = f"autonomy-{uuid.uuid4().hex}"
         parent_session_id = str(getattr(getattr(loop, "session", None), "id", "") or "")
@@ -550,7 +570,7 @@ class EokGovernor:
                     parent_session_id=parent_session_id,
                 )
             except Exception:
-                logger.debug("[eok.governor] origin registration failed", exc_info=True)
+                logger.debug("[autonomy.governor] origin registration failed", exc_info=True)
 
         run_plan = plan
         environment_brief = self._environment_capability_note()
@@ -568,7 +588,7 @@ class EokGovernor:
                 if curator is not None:
                     curator.curate(autonomy_session_id)
             except Exception:
-                logger.warning("[eok.governor] memory groom preparation failed", exc_info=True)
+                logger.warning("[autonomy.governor] memory groom preparation failed", exc_info=True)
             run_plan = replace(
                 run_plan,
                 prompt=(
@@ -601,7 +621,10 @@ class EokGovernor:
                 try:
                     drained = await executor.drain_async(3)
                 except Exception:
-                    logger.warning("[eok.governor] groom arbitration drain failed", exc_info=True)
+                    logger.warning(
+                        "[autonomy.governor] groom arbitration drain failed",
+                        exc_info=True,
+                    )
 
         self._record_run(
             kind=plan.kind,
@@ -630,12 +653,12 @@ class EokGovernor:
                     },
                 )
         except Exception:
-            logger.debug("[eok.governor] announce failed", exc_info=True)
+            logger.debug("[autonomy.governor] announce failed", exc_info=True)
 
     def _environment_capability_note(self) -> str:
         """Translate the user's awareness switches into a self-run brief.
 
-        The switches decide whether Eok is *told* it may look at the machine;
+        The switches decide whether Ember is *told* it may look at the machine;
         the actual permission still comes from the plugin-owned tool set and
         the safety engine's verdicts, which remain untouched.  When both
         switches are off the brief says so explicitly, so a self-run never
@@ -652,7 +675,7 @@ class EokGovernor:
             file_on = bool(cfg.get("env_file_scan"))
             app_on = bool(cfg.get("env_app_scan"))
         except Exception:
-            logger.debug("[eok.governor] awareness config unavailable", exc_info=True)
+            logger.debug("[autonomy.governor] awareness config unavailable", exc_info=True)
             return ""
         if not file_on and not app_on:
             return (
@@ -679,11 +702,11 @@ class EokGovernor:
 # Process-level singleton
 # ----------------------------------------------------------------------
 
-_shared_governor: EokGovernor | None = None
+_shared_governor: AutonomyGovernor | None = None
 
 
-def get_shared_eok_governor(engine: Any = None) -> EokGovernor:
-    """Return the process-wide :class:`EokGovernor`, creating it once.
+def get_shared_autonomy_governor(engine: Any = None) -> AutonomyGovernor:
+    """Return the process-wide :class:`AutonomyGovernor`, creating it once.
 
     Args:
         engine: The shared evolution engine the governor schedules for.
@@ -697,7 +720,7 @@ def get_shared_eok_governor(engine: Any = None) -> EokGovernor:
             from encre.improve.evolution.engine import get_shared_evolution_engine
 
             engine = get_shared_evolution_engine()
-        _shared_governor = EokGovernor(engine)
+        _shared_governor = AutonomyGovernor(engine)
     elif engine is not None:
         _shared_governor._engine = engine
     return _shared_governor

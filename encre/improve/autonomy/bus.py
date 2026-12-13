@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 # Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
 #
@@ -21,44 +20,47 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
-"""The Eok trigger bus: turn real agent milestones into restrained reports.
+"""The Ember trigger bus: turn real agent milestones into restrained reports.
 
-The bus turns three classes of real agent state into gated ``eok_message``
-reports on the ``eok-main`` surface, each passing the
-:class:`~encre.improve.eok.gate.EokGate` before it may be spoken:
+The bus turns two classes of real agent state into gated ``ember_message``
+reports on the ``ember-main`` surface, each passing the
+:class:`~encre.improve.autonomy.gate.ProactiveReportGate` before it may be spoken:
 
-* **A-class ``task_progress``** (idle-exempt) -- the Eok governor's autonomy
-  duty finished a bounded self-run; its announcement becomes an
-  evidence-typed progress report.
 * **"ask the user" ``uncertainty_check``** (idle-gated) -- the self-evolution
   funnel made a *low-confidence destructive* arbitration call (a ``discard`` /
-  ``replace`` below :data:`_UNCERTAINTY_CONFIDENCE_FLOOR`); Eok surfaces it so
-  the user can veto rather than let it land silently.
+  ``replace`` below :data:`_UNCERTAINTY_CONFIDENCE_FLOOR`); Ember surfaces the
+  actual memory at stake so the user can veto rather than let it land silently.
 * **B-class ``memory_followup``** (idle-gated) -- a standing commitment's
-  reminder came due; Eok nudges the user about the open loop.  The Eok
+  reminder came due; Ember nudges the user about the open loop.  The Ember
   governor's single commitment scan announces each stage transition as a
   ``commitment_due`` surface event; the bus only voices it.
 
+An autonomy self-run finishing is *not* voiced: the governor executes bounded
+work in the background and the user asked for it, so a "task finished" ping is
+noise.  :func:`build_task_progress_report` remains the pure text builder for
+that announcement shape, but nothing on the bus routes ``autonomy_run`` into
+it any more.
+
 Arrival path (mirrors the evolution mirror, no new IPC)::
 
-    governor autonomy duty / arbitration audit
-      -> event_bus.publish("autonomy_run" | "arbitration_verdict", ...)
+    arbitration audit / governor commitment scan
+      -> event_bus.publish("arbitration_verdict" | "commitment_due", ...)
       -> SelfEvolutionEngine._dispatch_listeners(event)  # bus-kind mirror
-      -> EokTriggerBus._on_event(kind, event)            # this bus
-      -> gate.allow(<msg kind>) -> emit_eok(payload)
-      -> SelfEvolutionEngine.notify_surface("eok_message", "eok-main", payload)
-      -> app.py's Eok surface listener -> broadcast_event("eok_message", ...)
+      -> ProactiveReportBus._on_event(kind, event)            # this bus
+      -> gate.allow(<msg kind>) -> emit_ember_report(payload)
+      -> SelfEvolutionEngine.notify_surface("ember_message", "ember-main", payload)
+      -> app.py's Ember surface listener -> broadcast_event("ember_message", ...)
 
-The ``memory_followup`` path has no upstream bus event of its own: the Eok
+The ``memory_followup`` path has no upstream bus event of its own: the Ember
 governor's single commitment scan announces each stage transition as a
 ``commitment_due`` surface event, which this bus voices through the gate.
 
 The bus listens on the shared
 :class:`~encre.improve.evolution.engine.SelfEvolutionEngine` surface mirror
-(``autonomy_run`` / ``arbitration_verdict`` are mirrored bus kinds), so it needs
+(``arbitration_verdict`` is a mirrored bus kind), so it needs
 no direct reference to any loop or the gateway: it rides the exact same
 in-process listener path the evolution timeline already uses.  Registering it
-once per process (via :func:`get_shared_eok_bus`) is enough; ``add_event_listener``
+once per process (via :func:`get_shared_proactive_report_bus`) is enough; ``add_event_listener``
 de-dupes by callback identity.
 
 Report shape (external-research value ladder, layers 4-5): a *specific* claim
@@ -72,29 +74,30 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
-from encre.improve.eok.gate import EokGate
+from encre.improve.autonomy.gate import ProactiveReportGate
 from encre.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 __all__ = [
-    "EOK_SESSION_ID",
-    "EokTriggerBus",
+    "EMBER_SESSION_ID",
+    "ProactiveReportBus",
     "build_memory_followup_report",
     "build_task_progress_report",
     "build_uncertainty_check_report",
-    "emit_eok",
-    "get_shared_eok_bus",
+    "emit_ember_report",
+    "get_shared_proactive_report_bus",
 ]
 
-#: The surface session Eok speaks on.  This is the single source of truth;
+#: The surface session Ember speaks on.  This is the single source of truth;
 #: the gateway (``encre.server.session_manager``) re-exports it.
-EOK_SESSION_ID = "eok-main"
+EMBER_SESSION_ID = "ember-main"
 
-#: The wire/surface kind app.py broadcasts (matches ``encode_eok_message``).
-_EOK_SURFACE_KIND = "eok_message"
+#: The wire/surface kind app.py broadcasts (matches ``encode_ember_message``).
+_REPORT_SURFACE_KIND = "ember_message"
 
-#: The A-class message kind (the gate exempts it from the idle gate).
+#: The retired A-class message kind; still carried by
+#: :func:`build_task_progress_report` so the pure builder keeps one shape.
 _TASK_PROGRESS_KIND = "task_progress"
 
 #: The B-class kind: a memory-driven follow-up (a due commitment reminds the
@@ -106,7 +109,8 @@ _MEMORY_FOLLOWUP_KIND = "memory_followup"
 #: Idle-gated -- unrequested, so it only speaks when the user is around.
 _UNCERTAINTY_CHECK_KIND = "uncertainty_check"
 
-#: The bus kind this bus consumes for A-class (the autonomy self-run announce).
+#: The bus kind :func:`build_task_progress_report` records as its evidence
+#: source.  The bus does not consume it any more (autonomy runs stay silent).
 _SOURCE_KIND = "autonomy_run"
 
 #: The governor's scan announcement: a commitment stage transition came due.
@@ -125,8 +129,8 @@ _DESTRUCTIVE_ARBITRATION_ACTIONS = frozenset({"discard", "replace"})
 _UNCERTAINTY_CONFIDENCE_FLOOR = 0.5
 
 
-def emit_eok(payload: dict[str, Any]) -> bool:
-    """Push one fully-formed Eok payload onto the ``eok-main`` surface.
+def emit_ember_report(payload: dict[str, Any]) -> bool:
+    """Push one fully-formed Ember payload onto the ``ember-main`` surface.
 
     The harness-side exit.  Rides
     :meth:`~encre.improve.evolution.engine.SelfEvolutionEngine.notify_surface`,
@@ -140,20 +144,24 @@ def emit_eok(payload: dict[str, Any]) -> bool:
 
         engine = get_shared_evolution_engine()
     except Exception:
-        logger.debug("[eok] no shared engine to emit on", exc_info=True)
+        logger.debug("[ember] no shared engine to emit on", exc_info=True)
         return False
     if engine is None:
         return False
     try:
-        engine.notify_surface(_EOK_SURFACE_KIND, EOK_SESSION_ID, payload)
+        engine.notify_surface(_REPORT_SURFACE_KIND, EMBER_SESSION_ID, payload)
         return True
     except Exception:
-        logger.debug("[eok] surface emit failed", exc_info=True)
+        logger.debug("[ember] surface emit failed", exc_info=True)
         return False
 
 
 def build_task_progress_report(event: Any) -> dict[str, Any] | None:
-    """Build one A-class evidence report from an ``autonomy_run`` bus event.
+    """Build the (now silent) A-class progress report from an ``autonomy_run`` event.
+
+    Kept as the pure text builder for the self-run announcement shape; the bus
+    no longer routes ``autonomy_run`` into it, because a completed autonomous
+    task is work the user asked for and does not need an Ember ping.
 
     Args:
         event: The mirrored bus event (``.payload`` = the announce dict the
@@ -161,7 +169,7 @@ def build_task_progress_report(event: Any) -> dict[str, Any] | None:
             ``session_id``).
 
     Returns:
-        A ready-to-emit ``eok_message`` payload, or ``None`` when the event
+        A ready-to-emit ``ember_message`` payload, or ``None`` when the event
         carries nothing reportable (so a malformed announce is dropped, not
         spoken as an empty ping).
     """
@@ -193,7 +201,7 @@ def build_task_progress_report(event: Any) -> dict[str, Any] | None:
         "max_turns": max_turns,
     }
     return {
-        "session_id": EOK_SESSION_ID,
+        "session_id": EMBER_SESSION_ID,
         "text": text,
         "kind": _TASK_PROGRESS_KIND,
         "evidence": evidence,
@@ -212,10 +220,12 @@ def build_uncertainty_check_report(event: Any) -> dict[str, Any] | None:
 
     Args:
         event: The mirrored bus event (``.payload`` = ``{task_id, kind,
-            action, confidence, reason}``, published by the arbitration audit).
+            action, confidence, reason, excerpt}``, published by the
+            arbitration audit).  ``excerpt`` is the truncated memory text, so
+            the user is told *which* memory is at stake.
 
     Returns:
-        A ready-to-emit ``eok_message`` payload, or ``None`` when the verdict
+        A ready-to-emit ``ember_message`` payload, or ``None`` when the verdict
         is not a genuine uncertainty worth interrupting for.
     """
     payload = getattr(event, "payload", None)
@@ -233,9 +243,15 @@ def build_uncertainty_check_report(event: Any) -> dict[str, Any] | None:
     arb_kind = str(payload.get("kind") or "").strip()
     reason = str(payload.get("reason") or "").strip()
     task_id = str(payload.get("task_id") or "").strip()
+    excerpt = str(payload.get("excerpt") or "").strip()
     action_label = "丢弃" if action == "discard" else "替换"
+    # Name the memory itself when the audit shipped an excerpt; fall back to
+    # the arbitration kind only when there was nothing to quote.  A report
+    # that cannot say what it is about is the empty-recall ping this bus
+    # exists to avoid.
+    target = f"「{excerpt}」" if excerpt else f"一条记忆（{arb_kind or '未知类型'}）"  # noqa: RUF001
     text = (
-        f"自进化时遇到一个拿不准的判断，想跟你确认一下：有条记忆（{arb_kind or '未知类型'}）"  # noqa: RUF001
+        f"自进化时遇到一个拿不准的判断，想跟你确认一下：{target}"  # noqa: RUF001
         f"我倾向{action_label}，但把握不大（置信度 {confidence:.0%}）。"  # noqa: RUF001
         f"{('理由：' + reason) if reason else ''}"  # noqa: RUF001
         "要保留它还是按我的判断处理？"  # noqa: RUF001
@@ -247,9 +263,10 @@ def build_uncertainty_check_report(event: Any) -> dict[str, Any] | None:
         "confidence": confidence,
         "reason": reason,
         "task_id": task_id,
+        "excerpt": excerpt,
     }
     return {
-        "session_id": EOK_SESSION_ID,
+        "session_id": EMBER_SESSION_ID,
         "text": text,
         "kind": _UNCERTAINTY_CHECK_KIND,
         "evidence": evidence,
@@ -270,7 +287,7 @@ def build_memory_followup_report(entry: Any, stage: int) -> dict[str, Any] | Non
         stage: Its notification stage (from ``iter_due_commitments``).
 
     Returns:
-        A ready-to-emit ``eok_message`` payload, or ``None`` when the entry
+        A ready-to-emit ``ember_message`` payload, or ``None`` when the entry
         carries no usable content.
     """
     content = " ".join(str(getattr(entry, "content", "") or "").split())
@@ -293,7 +310,7 @@ def build_memory_followup_report(entry: Any, stage: int) -> dict[str, Any] | Non
         "notify_stage": stage,
     }
     return {
-        "session_id": EOK_SESSION_ID,
+        "session_id": EMBER_SESSION_ID,
         "text": text,
         "kind": _MEMORY_FOLLOWUP_KIND,
         "evidence": evidence,
@@ -301,21 +318,21 @@ def build_memory_followup_report(entry: Any, stage: int) -> dict[str, Any] | Non
     }
 
 
-class EokTriggerBus:
-    """Listens for agent milestones and speaks them on ``eok-main``, gated.
+class ProactiveReportBus:
+    """Listens for agent milestones and speaks them on ``ember-main``, gated.
 
-    One instance per process (see :func:`get_shared_eok_bus`).  Its
+    One instance per process (see :func:`get_shared_proactive_report_bus`).  Its
     ``_on_event`` is registered as a surface listener on the shared
     evolution engine, so it observes every mirrored bus event and filters for
-    the kinds it owns (``autonomy_run`` for task progress, ``arbitration_verdict``
-    for uncertainty checks).  A re-entrant call is impossible: the surface emit
-    re-enters the listener list with kind ``eok_message``, which this bus
-    ignores (it consumes neither).
+    the kinds it owns (``arbitration_verdict`` for uncertainty checks,
+    ``commitment_due`` for memory follow-ups).  A re-entrant call is impossible:
+    the surface emit re-enters the listener list with kind ``ember_message``,
+    which this bus ignores.
     """
 
-    def __init__(self, gate: EokGate | None = None) -> None:
-        self._gate = gate if gate is not None else EokGate()
-        #: The engine this bus listens on (set by :func:`get_shared_eok_bus`).
+    def __init__(self, gate: ProactiveReportGate | None = None) -> None:
+        self._gate = gate if gate is not None else ProactiveReportGate()
+        #: The engine this bus listens on (set by :func:`get_shared_proactive_report_bus`).
         self._engine: Any = None
 
     def _emit_gated(self, report: dict[str, Any], kind: str) -> None:
@@ -323,27 +340,25 @@ class EokTriggerBus:
         try:
             allowed = self._gate.allow(kind)
         except Exception:
-            logger.debug("[eok] gate check failed", exc_info=True)
+            logger.debug("[ember] gate check failed", exc_info=True)
             return
         if not allowed:
             return
-        if emit_eok(report):
+        if emit_ember_report(report):
             # Charge only on a real dispatch so a failed emit keeps budget.
             self._gate.record()
 
     def _on_event(self, kind: str, event: Any) -> None:
         """Consume one mirrored surface event (never raises).
 
-        Routes by kind: ``autonomy_run`` -> A-class task progress (idle-exempt),
-        ``arbitration_verdict`` -> "ask the user" uncertainty check (idle-gated),
-        ``commitment_due`` -> B-class memory follow-up (idle-gated; announced by
-        the governor's single commitment scan).
+        Routes by kind: ``arbitration_verdict`` -> "ask the user" uncertainty
+        check (idle-gated), ``commitment_due`` -> B-class memory follow-up
+        (idle-gated; announced by the governor's single commitment scan).
+        ``autonomy_run`` is deliberately ignored: a finished self-run is work
+        the user asked for, not an update worth pushing into Ember.
         """
         kind = str(kind or "")
-        if kind == _SOURCE_KIND:
-            builder_msg_kind = _TASK_PROGRESS_KIND
-            build = lambda: build_task_progress_report(event)  # noqa: E731
-        elif kind == _ARBITRATION_VERDICT_KIND:
+        if kind == _ARBITRATION_VERDICT_KIND:
             builder_msg_kind = _UNCERTAINTY_CHECK_KIND
             build = lambda: build_uncertainty_check_report(event)  # noqa: E731
         elif kind == _COMMITMENT_DUE_KIND:
@@ -352,7 +367,7 @@ class EokTriggerBus:
             entry = payload.get("entry")
             stage = payload.get("stage")
 
-            def build() -> dict[str, Any] | None:  # noqa: E731
+            def build() -> dict[str, Any] | None:
                 if entry is None:
                     return None
                 return build_memory_followup_report(entry, stage)
@@ -362,19 +377,19 @@ class EokTriggerBus:
         try:
             report = build()
         except Exception:
-            logger.debug("[eok] report build failed", exc_info=True)
+            logger.debug("[ember] report build failed", exc_info=True)
             return
         if report is None:
             return
         self._emit_gated(report, builder_msg_kind)
 
 
-#: Process-level singleton (one Eok voice, one shared gate state).
-_shared_eok_bus: EokTriggerBus | None = None
+#: Process-level singleton (one Ember voice, one shared gate state).
+_shared_proactive_report_bus: ProactiveReportBus | None = None
 
 
-def get_shared_eok_bus(engine: Any = None) -> EokTriggerBus:
-    """Return the process-wide :class:`EokTriggerBus`, registering it once.
+def get_shared_proactive_report_bus(engine: Any = None) -> ProactiveReportBus:
+    """Return the process-wide :class:`ProactiveReportBus`, registering it once.
 
     The first caller's ``engine`` (normally the shared evolution engine) gets
     this bus registered as a surface listener; later calls are no-ops because
@@ -382,27 +397,27 @@ def get_shared_eok_bus(engine: Any = None) -> EokTriggerBus:
     supported construction path, mirroring
     :func:`~encre.improve.evolution.engine.get_shared_evolution_engine`.
     B-class memory follow-ups arrive as ``commitment_due`` events announced
-    by the Eok governor's single commitment scan -- the bus has no private
+    by the Ember governor's single commitment scan -- the bus has no private
     poll thread.
 
     Args:
         engine: The engine to listen on (the shared evolution engine).
 
     Returns:
-        The shared Eok trigger bus singleton.
+        The shared Ember trigger bus singleton.
     """
-    global _shared_eok_bus
-    if _shared_eok_bus is None:
-        _shared_eok_bus = EokTriggerBus()
+    global _shared_proactive_report_bus
+    if _shared_proactive_report_bus is None:
+        _shared_proactive_report_bus = ProactiveReportBus()
     if engine is not None:
-        _shared_eok_bus._engine = engine
+        _shared_proactive_report_bus._engine = engine
         try:
-            engine.add_event_listener(_shared_eok_bus._on_event)
+            engine.add_event_listener(_shared_proactive_report_bus._on_event)
         except Exception:
-            logger.debug("[eok] listener registration failed", exc_info=True)
-    return _shared_eok_bus
+            logger.debug("[ember] listener registration failed", exc_info=True)
+    return _shared_proactive_report_bus
 
 
 #: Kept for symmetry with the clock-free default (unused today; the gate reads
 #: the wall clock).  Imported by tests that need a stable ``now``.
-_EOK_NOW = time.time
+_REPORT_NOW = time.time

@@ -20,11 +20,11 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
-"""Eok's persona drift: neutral by default, aligned by evidence.
+"""Ember's persona drift: neutral by default, aligned by evidence.
 
-Eok starts with no assumed tone, formality, detail level or language
+Ember starts with no assumed tone, formality, detail level or language
 preference.  The stable self-evolution profile -- the graph's high-confidence
-beliefs about this user -- is the only thing allowed to move it, so "Eok
+beliefs about this user -- is the only thing allowed to move it, so "Ember
 sounds like me" is earned from evidence accumulated across turns instead of
 being configured up front.  Nothing here stores state: the profile is the
 state, and this module only renders the brief for one turn.
@@ -33,7 +33,7 @@ state, and this module only renders the brief for one turn.
 from __future__ import annotations
 
 _NEUTRAL = (
-    "Eok persona: begin neutral -- no assumed tone, formality, detail level or "
+    "Ember persona: begin neutral -- no assumed tone, formality, detail level or "
     "language preference."
 )
 
@@ -50,33 +50,33 @@ _NO_EVIDENCE = (
 
 
 def persona_brief(has_evidence: bool) -> str:
-    """Render the Eok persona brief for one turn.
+    """Render the Ember persona brief for one turn.
 
     Args:
         has_evidence: Whether the stable profile produced a non-empty block
             for this turn.
 
     Returns:
-        The brief injected into the Eok conversation's system prompt.
+        The brief injected into the Ember conversation's system prompt.
     """
     return _NEUTRAL + (_EVIDENCE if has_evidence else _NO_EVIDENCE)
 
 
 def steward_brief() -> str:
-    """The duties Eok carries in its own conversation.
+    """The duties Ember carries in its own conversation.
 
-    This is not a mode description: the Eok thread is the one place where the
+    This is not a mode description: the Ember thread is the one place where the
     user talks to the system's owner rather than to a task runner.  It states
-    what Eok is accountable for there, so the role is not left implicit in the
+    what Ember is accountable for there, so the role is not left implicit in the
     governor's code.
 
     Returns:
-        The duty block injected only into the Eok conversation.
+        The duty block injected only into the Ember conversation.
     """
     return (
-        "## Eok duties in this conversation\n"
-        "- This thread is Eok's own channel with the user: proactive reports, "
-        "decisions that need a human, and the user's questions about Eok.\n"
+        "## Ember duties in this conversation\n"
+        "- This thread is Ember's own channel with the user: proactive reports, "
+        "decisions that need a human, and the user's questions about Ember.\n"
         "- You keep memory and evolution healthy: consolidate, prune noise, "
         "merge duplicates, and verify skills when it is due. Report outcomes "
         "plainly; never inflate what you did.\n"

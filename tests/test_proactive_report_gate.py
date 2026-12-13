@@ -1,8 +1,8 @@
-"""Characterization + unit tests for the Eok A-class restraint path.
+"""Characterization + unit tests for the Ember A-class restraint path.
 
-Locks the CURRENT behavior of improve/eok/gate.py (the EokGate restraint
+Locks the CURRENT behavior of improve/ember/gate.py (the ProactiveReportGate restraint
 math: quiet hours, daily budget, min-gap, and the A-class idle-gate
-exemption) and improve/eok/bus.py (autonomy_run -> evidence report -> gated
+exemption) and improve/ember/bus.py (autonomy_run -> evidence report -> gated
 surface emit).
 """
 
@@ -10,15 +10,15 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import encre.improve.eok.bus as bus_mod
-import encre.improve.eok.gate as gate_mod
-from encre.improve.eok.bus import (
-    EokTriggerBus,
+import encre.improve.autonomy.bus as bus_mod
+import encre.improve.autonomy.gate as gate_mod
+from encre.improve.autonomy.bus import (
+    ProactiveReportBus,
     build_memory_followup_report,
     build_task_progress_report,
     build_uncertainty_check_report,
 )
-from encre.improve.eok.gate import EokGate
+from encre.improve.autonomy.gate import ProactiveReportGate
 
 
 def _cfg(monkeypatch, overrides: dict):
@@ -34,34 +34,34 @@ def _quiet(monkeypatch, in_quiet: bool):
 def test_task_progress_allowed_by_default(monkeypatch):
     _cfg(monkeypatch, {})
     _quiet(monkeypatch, False)
-    assert EokGate().allow("task_progress", now=1000.0) is True
+    assert ProactiveReportGate().allow("task_progress", now=1000.0) is True
 
 
 def test_master_switch_off_blocks(monkeypatch):
-    _cfg(monkeypatch, {"eok_enabled": False})
+    _cfg(monkeypatch, {"proactive_report_enabled": False})
     _quiet(monkeypatch, False)
-    assert EokGate().allow("task_progress", now=1000.0) is False
+    assert ProactiveReportGate().allow("task_progress", now=1000.0) is False
 
 
 def test_quiet_hours_block(monkeypatch):
     _cfg(monkeypatch, {})
     _quiet(monkeypatch, True)
-    assert EokGate().allow("task_progress", now=1000.0) is False
+    assert ProactiveReportGate().allow("task_progress", now=1000.0) is False
 
 
 def test_daily_budget_exhausted(monkeypatch):
-    _cfg(monkeypatch, {"eok_daily_budget": 1, "eok_min_gap_seconds": 0})
+    _cfg(monkeypatch, {"proactive_report_daily_budget": 1, "proactive_report_min_gap_seconds": 0})
     _quiet(monkeypatch, False)
-    gate = EokGate()
+    gate = ProactiveReportGate()
     gate.record(now=1000.0)
     # Window cap 1 already charged -> the next message is refused.
     assert gate.allow("task_progress", now=1001.0) is False
 
 
 def test_min_gap_too_soon_then_ok(monkeypatch):
-    _cfg(monkeypatch, {"eok_min_gap_seconds": 900, "eok_daily_budget": 100})
+    _cfg(monkeypatch, {"proactive_report_min_gap_seconds": 900, "proactive_report_daily_budget": 100})
     _quiet(monkeypatch, False)
-    gate = EokGate()
+    gate = ProactiveReportGate()
     gate.record(now=1000.0)
     assert gate.allow("task_progress", now=1100.0) is False  # 100s < 900s
     assert gate.allow("task_progress", now=2000.0) is True  # 1000s >= 900s
@@ -71,8 +71,8 @@ def test_a_class_skips_idle_gate(monkeypatch):
     _cfg(monkeypatch, {})
     _quiet(monkeypatch, False)
     # Simulate "the user is active (not idle)".
-    monkeypatch.setattr(EokGate, "_user_idle", lambda _self: False)
-    gate = EokGate()
+    monkeypatch.setattr(ProactiveReportGate, "_user_idle", lambda _self: False)
+    gate = ProactiveReportGate()
     # A-class (task_progress) is a awaited result: still allowed.
     assert gate.allow("task_progress", now=1000.0) is True
     # A non-exempt (B/C-class) report is gated on idle and thus refused.
@@ -90,7 +90,7 @@ def test_build_report_shape():
     )
     report = build_task_progress_report(event)
     assert report is not None
-    assert report["session_id"] == "eok-main"
+    assert report["session_id"] == "ember-main"
     assert report["kind"] == "task_progress"
     assert "due promise: summarize the report" in report["text"]
     assert report["evidence"]["autonomy_session_id"] == "autonomy-abc"
@@ -110,8 +110,8 @@ def test_bus_emits_when_allowed(monkeypatch):
     _cfg(monkeypatch, {})
     _quiet(monkeypatch, False)
     sent: list[dict] = []
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda payload: sent.append(payload) or True)
-    bus = EokTriggerBus()
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda payload: sent.append(payload) or True)
+    bus = ProactiveReportBus()
     event = SimpleNamespace(
         kind="autonomy_run",
         payload={"kind": "commitment", "reason": "r", "max_turns": 4, "session_id": "s"},
@@ -125,28 +125,28 @@ def test_bus_ignores_other_kinds(monkeypatch):
     _cfg(monkeypatch, {})
     _quiet(monkeypatch, False)
     sent: list[dict] = []
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda payload: sent.append(payload) or True)
-    bus = EokTriggerBus()
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda payload: sent.append(payload) or True)
+    bus = ProactiveReportBus()
     bus._on_event("memory_candidate", SimpleNamespace(payload={}))
     assert sent == []
 
 
 def test_bus_records_only_on_emit(monkeypatch):
-    _cfg(monkeypatch, {"eok_min_gap_seconds": 900})
+    _cfg(monkeypatch, {"proactive_report_min_gap_seconds": 900})
     _quiet(monkeypatch, False)
     # emit fails -> budget/min-gap must NOT be charged.
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda _payload: False)
-    bus = EokTriggerBus()
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda _payload: False)
+    bus = ProactiveReportBus()
     event = SimpleNamespace(
         kind="autonomy_run",
         payload={"kind": "commitment", "reason": "r", "max_turns": 4, "session_id": "s"},
     )
     bus._on_event("autonomy_run", event)
     # First emit failed, so the gate was not charged: a retry still allowed.
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda _payload: True)
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda _payload: True)
     bus._on_event("autonomy_run", event)
     sent_again: list[dict] = []
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda p: sent_again.append(p) or True)
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda p: sent_again.append(p) or True)
     # Within min-gap this is now refused (charged by the successful emit).
     assert bus._on_event("autonomy_run", event) is None
     assert sent_again == []
@@ -163,7 +163,7 @@ def test_memory_followup_builder_shape():
     )
     report = build_memory_followup_report(entry, stage=1)
     assert report is not None
-    assert report["session_id"] == "eok-main"
+    assert report["session_id"] == "ember-main"
     assert report["kind"] == "memory_followup"
     assert "summarize the weekly report" in report["text"]
     assert report["evidence"]["source"] == "due_commitment"
@@ -183,16 +183,16 @@ def test_memory_followup_routed_and_idle_gated(monkeypatch):
     report = build_memory_followup_report(entry, stage=0)
     assert report is not None
     sent: list[dict] = []
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda p: sent.append(p) or True)
-    bus = EokTriggerBus()
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda p: sent.append(p) or True)
+    bus = ProactiveReportBus()
     # User is idle -> the B-class report is admitted.
-    monkeypatch.setattr(EokGate, "_user_idle", lambda _self: True)
+    monkeypatch.setattr(ProactiveReportGate, "_user_idle", lambda _self: True)
     bus._emit_gated(report, "memory_followup")
     assert len(sent) == 1
     assert sent[0]["kind"] == "memory_followup"
     # User active -> idle gate refuses it.
-    monkeypatch.setattr(EokGate, "_user_idle", lambda _self: False)
-    bus2 = EokTriggerBus()
+    monkeypatch.setattr(ProactiveReportGate, "_user_idle", lambda _self: False)
+    bus2 = ProactiveReportBus()
     bus2._emit_gated(report, "memory_followup")
     assert len(sent) == 1  # unchanged
 
@@ -212,7 +212,7 @@ def test_uncertainty_builder_low_confidence_destructive():
     )
     report = build_uncertainty_check_report(event)
     assert report is not None
-    assert report["session_id"] == "eok-main"
+    assert report["session_id"] == "ember-main"
     assert report["kind"] == "uncertainty_check"
     assert report["evidence"]["action"] == "discard"
     assert report["evidence"]["confidence"] == 0.2
@@ -239,10 +239,10 @@ def test_bus_routes_arbitration_to_uncertainty(monkeypatch):
     _cfg(monkeypatch, {})
     _quiet(monkeypatch, False)
     sent: list[dict] = []
-    monkeypatch.setattr(bus_mod, "emit_eok", lambda p: sent.append(p) or True)
+    monkeypatch.setattr(bus_mod, "emit_ember_report", lambda p: sent.append(p) or True)
     # uncertainty_check is idle-gated: only admitted while the user is idle.
-    monkeypatch.setattr(EokGate, "_user_idle", lambda _self: True)
-    bus = EokTriggerBus()
+    monkeypatch.setattr(ProactiveReportGate, "_user_idle", lambda _self: True)
+    bus = ProactiveReportBus()
     event = SimpleNamespace(
         kind="arbitration_verdict",
         payload={
